@@ -181,7 +181,8 @@ Voraussetzungen (Windows, Ziel `x86_64-pc-windows-msvc`):
 
 1. **Rust** stable ≥ 1.88 und die **MSVC Build Tools** (inkl. Windows SDK)
 2. **FFmpeg 9.0 Shared-Build (LGPL) mit Headern und Libs**, z. B. von
-   [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) (`ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip`)
+   [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds/releases) (Monatsarchiv `autobuild-2026-10-31-12-59`,
+   `ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip`; die CI verwendet genau diesen Build)
 3. **libclang** (für `bindgen`), z. B. LLVM oder `pip install libclang`
 
 ```powershell

@@ -5,8 +5,10 @@ description: >
 
 inputs:
   ffmpeg-url:
+    # Fest auf ein Monatsarchiv gepinnt: unter "latest" bietet BtbN nur die jeweils aktuellen
+    # Reihen an (die 9.0-Datei verschwand dort im Dezember 2026). Monatsarchive bleiben liegen.
     description: URL des FFmpeg-Zips (BtbN/FFmpeg-Builds, win64-lgpl-shared)
-    default: https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip
+    default: https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-n9.0.2-39-g7adfbe40dc-win64-lgpl-shared-9.0.zip
 
 outputs:
   ffmpeg-dir:
