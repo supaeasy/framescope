@@ -5,6 +5,16 @@ Alle nennenswerten Änderungen an FrameScope. Das Format folgt
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+### Hinzugefügt
+- **Versatz im A/B-Vergleich.** `K` (oder Ketten-Button) löst die Kopplung; dann lässt sich ein Video allein an eine Stelle spulen (`Tab` wechselt zwischen A und B). Erneutes `K` koppelt wieder und übernimmt den Abstand der angezeigten Frames als Versatz; `Umschalt+K` löscht ihn.
+- **Getrennter Ton für A und B.** Video B hat jetzt eine eigene Tonspur; zwei Ton-Buttons in der Steuerleiste (`M` = A, `Umschalt+M` = B). Standard: nur A ist hörbar.
+
+### Geändert
+- **Pfeiltasten während der Wiedergabe** springen 5 s zurück/vor; in der Pause bleibt es beim Einzelbild-Schritt.
+- Im Vergleich zeigt die Steuerleiste das andere Video kompakt („B F 148“); bei schmalem Fenster entfällt dort die fps-Angabe.
+
 ## [0.7.0] - 2026-10-26
 
 ### Hinzugefügt

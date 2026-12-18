@@ -41,6 +41,14 @@ pub struct Compare {
     pub split: f32,
     /// Zuletzt an B weitergegebener Ereigniszähler von A (`u64::MAX` = noch nichts übertragen).
     seen_events: u64,
+    /// B folgt A (sonst laufen beide unabhängig, z. B. um B an eine Stelle zu spulen).
+    pub linked: bool,
+    /// Versatz in Sekunden: B steht auf `A + offset` (gesetzt beim erneuten Koppeln).
+    pub offset: f64,
+    /// Bei gelöster Kopplung steuern Tasten und Timeline Video B statt A.
+    pub active_b: bool,
+    /// Ton von B stumm (Standard: nur der Ton von A ist zu hören).
+    pub muted: bool,
 }
 
 impl Compare {
@@ -52,6 +60,10 @@ impl Compare {
             mode: Mode::Wipe,
             split: 0.5,
             seen_events: u64::MAX,
+            linked: true,
+            offset: 0.0,
+            active_b: false,
+            muted: true,
         }
     }
 
@@ -62,10 +74,58 @@ impl Compare {
 
     /// B an A ausrichten: bei jeder Aktion von A hart, dazwischen läuft B auf der Uhr von A.
     pub fn follow_master(&mut self, a: &Player) {
-        if a.events != self.seen_events && self.player.mirror(a.position(), a.playing) {
+        if !self.linked {
+            self.player.external_clock = None;
+            return;
+        }
+        // In der Pause zählt der angezeigte Frame von A (die Uhr kann zwischen zwei Frames stehen).
+        let base = match (&a.current, a.playing) {
+            (Some(f), false) => f.pts,
+            _ => a.position(),
+        };
+        let t = base + self.offset;
+        if a.events != self.seen_events && self.player.mirror(t, a.playing) {
             self.seen_events = a.events;
         }
-        self.player.external_clock = a.playing.then(|| a.position());
+        self.player.external_clock = a.playing.then_some(t);
+    }
+
+    /// Kopplung lösen: A und B laufen unabhängig; Tasten und Timeline steuern zunächst B.
+    pub fn unlink(&mut self) {
+        self.linked = false;
+        self.active_b = true;
+    }
+
+    /// Wieder koppeln: der aktuelle Abstand der angezeigten Frames wird zum Versatz.
+    pub fn link(&mut self, a: &Player) {
+        let pos = |p: &Player| p.current.as_ref().map_or(p.position(), |f| f.pts);
+        self.offset = pos(&self.player) - pos(a);
+        self.linked = true;
+        self.active_b = false;
+        self.invalidate();
+    }
+
+    /// Versatz verwerfen und wieder synchron ab gleicher Zeit koppeln.
+    pub fn reset_offset(&mut self) {
+        self.offset = 0.0;
+        self.linked = true;
+        self.active_b = false;
+        self.invalidate();
+    }
+
+    /// Kurztext für Versatz und Kopplung, z. B. „Versatz +1,240 s“.
+    pub fn offset_label(&self) -> String {
+        if !self.linked {
+            return format!(
+                "Getrennt · steuert {}",
+                if self.active_b { "B" } else { "A" }
+            );
+        }
+        if self.offset.abs() < 0.0005 {
+            "Gekoppelt".into()
+        } else {
+            format!("Versatz {:+.3} s", self.offset).replace('.', ",")
+        }
     }
 }
 

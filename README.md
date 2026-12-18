@@ -33,14 +33,18 @@ geschrieben in Rust. Kein Installer, keine Registry-Einträge, keine Daten in `%
 | Taste | Aktion |
 |---|---|
 | `Leertaste` oder **Klick ins Bild** | Wiedergabe / Pause |
-| `←` / `→` | Ein Frame zurück / vor |
+| `←` / `→` | In der Pause ein Frame zurück / vor, während der Wiedergabe 5 s zurück / vor |
 | `Umschalt` + `←` / `→` | Voriger / nächster Keyframe |
 | `I` / `O` | Loop-Anfang / Loop-Ende auf den aktuellen Frame setzen |
 | `L` | Loop an/aus (ohne Marker: ganzes Video) |
 | `X` | Loop-Marker löschen |
 | `S` | Aktuellen Frame als PNG speichern (`<videoname>_frame<nummer>.png`) |
 | `Umschalt` + `S` | Wie `S`, aber Speicherort wählen (wird als neuer Standardordner gemerkt) |
-| `M` | Stumm |
+| `M` | Stumm (im Vergleich: Ton von Video A) |
+| `Umschalt` + `M` | Ton von Video B an/aus (Vergleich) |
+| `K` | Vergleich: A/B-Kopplung lösen bzw. mit dem aktuellen Abstand als Versatz wieder koppeln |
+| `Umschalt` + `K` | Vergleich: Versatz löschen und synchron koppeln |
+| `Tab` | Vergleich bei gelöster Kopplung: zwischen Steuerung von A und B wechseln |
 | `↑` / `↓` | Lautstärke ±5 % |
 | `F` / `Esc` / Doppelklick | Vollbild |
 | `1` | Fenster auf die **Originalgröße des Videos** setzen (1 Videopixel = 1 Bildschirmpixel) |
@@ -116,6 +120,15 @@ Frame bis zu dieser Zeit). Die Anzeige `B F 88 / 300` zeigt Frame und Gesamtzahl
 
 Im Schieber- und Überblenden-Modus wird B auf das Bildfeld von A gestreckt (sinnvoll für gleichen Inhalt in
 unterschiedlicher Auflösung). Frame-Export (`S`) und Loop beziehen sich auf Video A.
+
+**Versatz zwischen A und B:** Sind die Videos fast gleich, aber leicht verschoben, löst `K` (oder der Ketten-Button
+oben) die Kopplung. Tasten und Timeline steuern dann Video B (mit `Tab` wahlweise A), die Marke im Bild zeigt
+„steuerbar“. Steht B an der passenden Stelle, koppelt `K` wieder: der Abstand der beiden angezeigten Frames wird zum
+Versatz (z. B. „Versatz +0,400 s“), und B läuft ab dann um diesen Versatz verschoben mit A. `Umschalt+K` löscht den
+Versatz.
+
+**Ton im Vergleich:** A und B haben je einen eigenen Ton-Button in der Steuerleiste (`M` für A, `Umschalt+M` für B).
+Beim Öffnen ist nur der Ton von A zu hören; die Lautstärke gilt für beide.
 
 ### Synchronisierte Wiedergabe (mehrere Fenster)
 

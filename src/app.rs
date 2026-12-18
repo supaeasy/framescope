@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 /// Höhe der Control-Leiste unten (Verlauf, Timeline, Schaltflächen), in Punkten.
 const CONTROLS_HEIGHT: f32 = 144.0;
+/// Sprungweite der Pfeiltasten während der Wiedergabe.
+const JUMP_SECONDS: f64 = 5.0;
 /// Wie lange die Controls nach der letzten Mausbewegung sichtbar bleiben.
 const CONTROLS_TIMEOUT: f64 = 2.5;
 /// Anzeigedauer von Meldungen (Sekunden).
@@ -148,11 +150,18 @@ impl PlayerApp {
             return;
         }
         let wake_ctx = ctx.clone();
-        let player = Player::new(path, move || wake_ctx.request_repaint(), 0.0, true, false);
+        let player = Player::new(
+            path,
+            move || wake_ctx.request_repaint(),
+            self.volume,
+            true,
+            true,
+        );
         let mut new = Compare::new(player);
         if let Some(old) = self.compare.as_ref() {
             new.mode = old.mode;
             new.split = old.split;
+            new.muted = old.muted;
         }
         let title = {
             let a = self
@@ -310,6 +319,33 @@ impl PlayerApp {
                         });
                     });
             });
+    }
+
+    /// Player, den Tasten und Timeline steuern: A, oder B bei gelöster Kopplung mit B aktiv.
+    fn nav_player(&mut self) -> Option<&mut Player> {
+        match self.compare.as_mut() {
+            Some(c) if !c.linked && c.active_b => Some(&mut c.player),
+            _ => self.player.as_mut(),
+        }
+    }
+
+    /// Kopplung von A und B lösen bzw. mit dem aktuellen Abstand als Versatz wieder herstellen.
+    fn toggle_link(&mut self, ctx: &egui::Context, reset: bool) {
+        let (Some(c), Some(a)) = (self.compare.as_mut(), self.player.as_ref()) else {
+            return;
+        };
+        let msg = if reset {
+            c.reset_offset();
+            "Gekoppelt ohne Versatz".to_string()
+        } else if c.linked {
+            c.unlink();
+            "Kopplung gelöst – Tasten und Timeline steuern B (Tab: A/B wechseln, K: koppeln)"
+                .to_string()
+        } else {
+            c.link(a);
+            format!("Gekoppelt · {}", c.offset_label())
+        };
+        self.toast(ctx, msg, false);
     }
 
     fn close_compare(&mut self, ctx: &egui::Context) {
@@ -604,6 +640,10 @@ impl PlayerApp {
             compare_toggle: bool,
             compare_mode: bool,
             drop_to_b: bool,
+            mute_b: bool,
+            link_reset: bool,
+            link: bool,
+            switch_ab: bool,
         }
         // Zählt Tastendrücke (inkl. Wiederholungen) und verbraucht sie.
         fn presses(i: &mut egui::InputState, mods: Modifiers, key: Key) -> usize {
@@ -632,7 +672,11 @@ impl PlayerApp {
             key_fwd: presses(i, Modifiers::SHIFT, Key::ArrowRight),
             back: presses(i, Modifiers::NONE, Key::ArrowLeft),
             fwd: presses(i, Modifiers::NONE, Key::ArrowRight),
+            mute_b: i.consume_key(Modifiers::SHIFT, Key::M),
             mute: i.consume_key(Modifiers::NONE, Key::M),
+            link_reset: i.consume_key(Modifiers::SHIFT, Key::K),
+            link: i.consume_key(Modifiers::NONE, Key::K),
+            switch_ab: i.consume_key(Modifiers::NONE, Key::Tab),
             vol_up: presses(i, Modifiers::NONE, Key::ArrowUp),
             vol_down: presses(i, Modifiers::NONE, Key::ArrowDown),
             loop_in: i.consume_key(Modifiers::NONE, Key::I),
@@ -675,6 +719,19 @@ impl PlayerApp {
         if k.compare_mode {
             if let Some(c) = self.compare.as_mut() {
                 c.mode = c.mode.next();
+            }
+        }
+        if k.link || k.link_reset {
+            self.toggle_link(ctx, k.link_reset);
+        }
+        if k.switch_ab {
+            if let Some(c) = self.compare.as_mut().filter(|c| !c.linked) {
+                c.active_b = !c.active_b;
+            }
+        }
+        if k.mute_b {
+            if let Some(c) = self.compare.as_mut() {
+                c.muted = !c.muted;
             }
         }
         if k.open {
@@ -741,6 +798,12 @@ impl PlayerApp {
         if let Some(p) = self.player.as_mut() {
             p.set_volume(self.volume);
             p.set_muted(self.muted);
+        }
+        if let Some(c) = self.compare.as_mut() {
+            c.player.set_volume(self.volume);
+            c.player.set_muted(c.muted);
+        }
+        if let Some(p) = self.nav_player() {
             if k.space {
                 p.toggle();
             }
@@ -761,9 +824,14 @@ impl PlayerApp {
             if keys != 0 {
                 p.step_key_n(keys);
             }
+            // Pfeiltasten: in der Pause ein Frame, während der Wiedergabe ein Sprung um 5 s.
             let frames = k.fwd as isize - k.back as isize;
             if frames != 0 {
-                p.step(frames);
+                if p.playing {
+                    p.seek_time(p.position() + JUMP_SECONDS * frames as f64);
+                } else {
+                    p.step(frames);
+                }
             }
         }
     }
@@ -827,7 +895,17 @@ impl PlayerApp {
         };
         let safe = self.safe;
         let tex_b = c.texture.clone();
-        let name_b = file_label(&c.player.path);
+        let mut name_b = file_label(&c.player.path);
+        // Bei gelöster Kopplung zeigen die Marken, welches Video die Tasten steuern.
+        let mut name_a = name_a;
+        if !c.linked {
+            let tag = "  ·  steuerbar";
+            if c.active_b {
+                name_b.push_str(tag);
+            } else {
+                name_a.push_str(tag);
+            }
+        }
         let pointer_x = resp.interact_pointer_pos().map(|p| p.x);
 
         match c.mode {
@@ -1064,6 +1142,8 @@ impl PlayerApp {
         let mut codec_btn = false;
         let (mut minimize, mut maximize, mut close) = (false, false, false);
         let compare_label = self.compare.as_ref().map(|c| c.mode.label());
+        let link_state = self.compare.as_ref().map(|c| (c.linked, c.offset_label()));
+        let (mut link_btn, mut switch_btn) = (false, false);
         let has_a = self.player.is_some();
         let maximized = Self::is_maximized(ctx);
         // In schmalen Fenstern nur Icons (der Tooltip nennt die Funktion).
@@ -1136,6 +1216,30 @@ impl PlayerApp {
                     }
                     pin = ui::ghost_button(ui, Some(ui::Glyph::Regular(ph::PUSH_PIN)), "", self.always_on_top, "Immer im Vordergrund (T)").clicked();
                     help = ui::ghost_button(ui, Some(ui::Glyph::Regular(ph::QUESTION)), "", self.help, "Tastenkürzel (F1)").clicked();
+                    if let Some((linked, text)) = &link_state {
+                        link_btn = ui::ghost_button(
+                            ui,
+                            Some(ui::Glyph::Regular(if *linked { ph::LINK_SIMPLE } else { ph::LINK_BREAK })),
+                            &label(text),
+                            !*linked,
+                            if *linked {
+                                "A/B-Kopplung lösen, um ein Video an eine andere Stelle zu spulen (K) · Umschalt+K: Versatz löschen"
+                            } else {
+                                "Wieder koppeln: der jetzige Abstand von A und B wird zum Versatz (K)"
+                            },
+                        )
+                        .clicked();
+                        if !*linked {
+                            switch_btn = ui::ghost_button(
+                                ui,
+                                Some(ui::Glyph::Regular(ph::ARROWS_DOWN_UP)),
+                                "",
+                                false,
+                                "Steuern: zwischen A und B wechseln (Tab)",
+                            )
+                            .clicked();
+                        }
+                    }
                     if let Some(mode) = compare_label {
                         cmp_mode = ui::ghost_button(
                             ui,
@@ -1210,6 +1314,14 @@ impl PlayerApp {
                 c.mode = c.mode.next();
             }
         }
+        if link_btn {
+            self.toggle_link(ctx, false);
+        }
+        if switch_btn {
+            if let Some(c) = self.compare.as_mut() {
+                c.active_b = !c.active_b;
+            }
+        }
         if minimize {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
@@ -1267,7 +1379,7 @@ impl PlayerApp {
         }
         const ROWS: &[(&str, &str)] = &[
             ("Leertaste", "Wiedergabe / Pause"),
-            ("← / →", "Ein Frame zurück / vor"),
+            ("← / →", "Pause: ein Frame · Wiedergabe: 5 s zurück / vor"),
             ("Umschalt + ← / →", "Voriger / nächster Keyframe"),
             ("↑ / ↓  ·  M", "Lautstärke  ·  Stumm"),
             ("I  /  O", "Loop-Anfang / -Ende setzen"),
@@ -1285,6 +1397,12 @@ impl PlayerApp {
             ("1", "Fenster auf Originalgröße des Videos"),
             ("T  ·  G", "Immer im Vordergrund  ·  Fenster anordnen"),
             ("Strg + B  ·  C", "Vergleich mit Video B  ·  Modus wechseln"),
+            (
+                "K  ·  Umschalt + K",
+                "A/B-Kopplung lösen/mit Versatz koppeln  ·  ohne Versatz",
+            ),
+            ("Tab", "Bei gelöster Kopplung: A oder B steuern"),
+            ("Umschalt + M", "Ton von Video B an/aus"),
             (
                 "Y  ·  Umschalt + Y",
                 "Sync mit anderen Fenstern  ·  Versatz abgleichen",
@@ -1409,12 +1527,34 @@ impl PlayerApp {
 
     /// Control-Leiste unten: Verlauf über dem Video, Timeline, Schaltflächen, Zähler.
     fn draw_controls(&mut self, ctx: &egui::Context) {
-        let b_txt = self
+        // Bei gelöster Kopplung mit B aktiv steuert die Leiste B; der Text zeigt dann den Stand von A.
+        let b_active = self
             .compare
             .as_ref()
-            .map(|c| format!("B {}", frame_texts(&c.player).0));
-        let Some(p) = self.player.as_mut() else {
-            return;
+            .is_some_and(|c| !c.linked && c.active_b);
+        let b_txt = self.compare.as_ref().map(|c| {
+            if b_active {
+                self.player
+                    .as_ref()
+                    .map_or_else(String::new, |a| other_frame("A", a))
+            } else {
+                other_frame("B", &c.player)
+            }
+        });
+        let audio_b = self
+            .compare
+            .as_ref()
+            .map(|c| (c.muted, c.player.has_audio()));
+        let has_audio_a = self.player.as_ref().is_some_and(Player::has_audio);
+        let mut toggle_mute_b = false;
+        let volume = &mut self.volume;
+        let muted = &mut self.muted;
+        let p = match self.compare.as_mut() {
+            Some(c) if !c.linked && c.active_b => &mut c.player,
+            _ => match self.player.as_mut() {
+                Some(p) => p,
+                None => return,
+            },
         };
 
         const PAD_X: f32 = 18.0;
@@ -1560,7 +1700,8 @@ impl PlayerApp {
                             counter.on_hover_text(tip);
                         }
                         ui.add_space(4.0);
-                        if p.info.is_some() {
+                        // Im Vergleich bei schmalem Fenster entfällt die fps-Angabe (steht in den Codec-Infos).
+                        if p.info.is_some() && (b_txt.is_none() || inner_w >= 1250.0) {
                             let (text, tip) = scan_label(p);
                             ui.label(RichText::new(text).size(12.0).color(ui::N400))
                                 .on_hover_text(tip);
@@ -1599,28 +1740,62 @@ impl PlayerApp {
                             if ui::ghost_icon(ui, fs, ui::ACCENT, false, "Vollbild (F)").clicked() {
                                 want_fullscreen = true;
                             }
-                            if p.has_audio() {
-                                let mut vol = self.volume;
-                                if ui::volume_bar(ui, &mut vol, self.muted) {
-                                    self.volume = vol;
-                                    self.muted = false;
+                            if has_audio_a || audio_b.is_some_and(|(_, h)| h) {
+                                let all_silent =
+                                    *muted && audio_b.is_none_or(|(m, _)| m);
+                                let mut vol = *volume;
+                                if ui::volume_bar(ui, &mut vol, all_silent) {
+                                    *volume = vol;
                                 }
-                                let silent = self.muted || self.volume <= 0.0;
-                                let g = if silent {
-                                    ph::SPEAKER_X
-                                } else {
-                                    ph::SPEAKER_HIGH
+                                let glyph = |silent: bool| {
+                                    ui::Glyph::Regular(if silent || *volume <= 0.0 {
+                                        ph::SPEAKER_X
+                                    } else {
+                                        ph::SPEAKER_HIGH
+                                    })
                                 };
-                                if ui::ghost_icon(
-                                    ui,
-                                    ui::Glyph::Regular(g),
-                                    ui::ACCENT,
-                                    false,
-                                    "Stumm (M) · Lautstärke ↑/↓",
-                                )
-                                .clicked()
-                                {
-                                    self.muted = !self.muted;
+                                match audio_b {
+                                    // Vergleich: getrennte Stummschaltung für A und B
+                                    // (rechts-nach-links-Layout: erst B, dann A).
+                                    Some((muted_b, has_b)) => {
+                                        if has_b
+                                            && ui::ghost_button(
+                                                ui,
+                                                Some(glyph(muted_b)),
+                                                "B",
+                                                !muted_b,
+                                                "Ton von Video B an/aus (Umschalt+M)",
+                                            )
+                                            .clicked()
+                                        {
+                                            toggle_mute_b = true;
+                                        }
+                                        if has_audio_a
+                                            && ui::ghost_button(
+                                                ui,
+                                                Some(glyph(*muted)),
+                                                "A",
+                                                !*muted,
+                                                "Ton von Video A an/aus (M) · Lautstärke ↑/↓",
+                                            )
+                                            .clicked()
+                                        {
+                                            *muted = !*muted;
+                                        }
+                                    }
+                                    None => {
+                                        if ui::ghost_icon(
+                                            ui,
+                                            glyph(*muted),
+                                            ui::ACCENT,
+                                            false,
+                                            "Stumm (M) · Lautstärke ↑/↓",
+                                        )
+                                        .clicked()
+                                        {
+                                            *muted = !*muted;
+                                        }
+                                    }
                                 }
                             }
                             if ui::ghost_icon(
@@ -1663,6 +1838,11 @@ impl PlayerApp {
         if want_fullscreen {
             self.set_fullscreen(ctx, !fullscreen);
         }
+        if toggle_mute_b {
+            if let Some(c) = self.compare.as_mut() {
+                c.muted = !c.muted;
+            }
+        }
     }
 }
 
@@ -1703,6 +1883,14 @@ fn is_key(p: &Player, pts: f64, decoder_flag: bool) -> bool {
     }
 }
 
+/// Kurzer Zähler des anderen Videos im Vergleich, z. B. „B F 140“.
+fn other_frame(tag: &str, p: &Player) -> String {
+    match p.frame_no() {
+        Some(n) => format!("{tag} F {n}"),
+        None => format!("{tag} F –"),
+    }
+}
+
 /// „F 42“, „/ 600“ und Timecode des aktuellen Frames (Teile einzeln, für die Zähler-Anzeige).
 fn frame_parts(p: &Player) -> (String, String, String) {
     let Some(cur) = &p.current else {
@@ -1719,20 +1907,6 @@ fn frame_parts(p: &Player) -> (String, String, String) {
             "/ –".into(),
             timecode::format_nominal(cur.pts, p.fps()),
         ),
-    }
-}
-
-/// Texte „F 42 / 600“ und Timecode des aktuellen Frames.
-fn frame_texts(p: &Player) -> (String, String) {
-    let Some(cur) = &p.current else {
-        return ("F – / –".into(), "--:--:--:--".into());
-    };
-    match (&p.index, p.frame_no()) {
-        (Some(idx), Some(n)) => (
-            format!("F {n} / {}", idx.len()),
-            timecode::format(cur.pts, idx.frame_in_second(n)),
-        ),
-        _ => ("F – / –".into(), timecode::format_nominal(cur.pts, p.fps())),
     }
 }
 
