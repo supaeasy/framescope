@@ -1,9 +1,10 @@
 //! Decoder-Thread: öffnet die Datei, dekodiert Frames (swscale → RGBA) und
 //! liefert sie über einen Channel an die UI. Seeks werden per Command gesendet.
 
-use crate::index::{self, FrameIndex};
+use crate::index::{self, ratio, FrameIndex};
 use anyhow::{anyhow, Context as _, Result};
 use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender, TryRecvError};
+use eframe::egui::{Color32, ColorImage, Vec2};
 use ffmpeg::{format, format::Pixel, media::Type, software::scaling, util::frame::video::Video};
 use ffmpeg_next as ffmpeg;
 use std::path::{Path, PathBuf};
@@ -13,14 +14,6 @@ use std::thread;
 const AV_TIME_BASE: f64 = 1_000_000.0;
 /// Anzahl vorab dekodierter Frames, die in der UI-Queue warten dürfen.
 const QUEUE_DEPTH: usize = 3;
-
-/// Entwickler-Schalter aus der Umgebung (nur zum Messen).
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(default)
-}
 
 #[derive(Clone, Debug)]
 pub struct VideoInfo {
@@ -36,7 +29,7 @@ pub struct VideoInfo {
     pub details: Vec<(&'static str, String)>,
 }
 
-/// Ein dekodierter Frame in Originalauflösung (RGBA, dicht gepackt).
+/// Ein dekodierter Frame in Originalauflösung (aufrecht gedreht).
 pub struct Frame {
     /// Seek-Generation, zu der der Frame gehört (veraltete werden verworfen).
     pub serial: u64,
@@ -45,9 +38,17 @@ pub struct Frame {
     pub key: bool,
     /// Der Frame ist als Halbbild-Material (interlaced) markiert.
     pub interlaced: bool,
-    pub width: usize,
-    pub height: usize,
-    pub rgba: Vec<u8>,
+    pub image: Arc<ColorImage>,
+    /// Breite eines Pixels im Verhältnis zur Höhe (PAL-Breitbild: 64/45, sonst meist 1).
+    pub pixel_aspect: f32,
+}
+
+impl Frame {
+    /// Größe, in der das Bild unverzerrt erscheint (in Bildschirmpixeln bei 100 %).
+    pub fn display_size(&self) -> Vec2 {
+        let [w, h] = self.image.size;
+        Vec2::new(w as f32 * self.pixel_aspect, h as f32)
+    }
 }
 
 pub enum Command {
@@ -68,6 +69,8 @@ pub struct DecoderHandle {
     pub events: Receiver<Event>,
     /// Frame-Index, sobald der Hintergrund-Scan fertig ist.
     pub index: Receiver<Arc<FrameIndex>>,
+    /// Lebt so lange wie das Handle; der Index-Scan hört auf, wenn es weg ist.
+    _alive: Arc<()>,
 }
 
 impl DecoderHandle {
@@ -75,12 +78,14 @@ impl DecoderHandle {
     /// Das Droppen des Handles beendet den Thread.
     pub fn spawn(path: PathBuf, wake: impl Fn() + Send + Sync + Clone + 'static) -> Self {
         let (cmd_tx, cmd_rx) = unbounded();
-        let (ev_tx, ev_rx) = bounded(env_usize("FRAMESCOPE_QUEUE", QUEUE_DEPTH));
+        let (ev_tx, ev_rx) = bounded(QUEUE_DEPTH);
         let (idx_tx, idx_rx) = bounded(1);
         let (idx_path, idx_wake) = (path.clone(), wake.clone());
+        let alive = Arc::new(());
+        let wanted = Arc::downgrade(&alive);
         let scan = thread::Builder::new().name("index".into()).spawn(move || {
             // Fehler sind hier unkritisch: ohne Index entfallen nur Framecount/Marker.
-            if let Ok(index) = index::scan(&idx_path) {
+            if let Ok(index) = index::scan(&idx_path, || wanted.strong_count() > 0) {
                 let _ = idx_tx.send(Arc::new(index));
                 idx_wake();
             }
@@ -103,6 +108,7 @@ impl DecoderHandle {
             cmd: cmd_tx,
             events: ev_rx,
             index: idx_rx,
+            _alive: alive,
         }
     }
 }
@@ -114,6 +120,9 @@ struct Source {
     time_base: f64,
     start: f64,
     fps: f64,
+    /// Vierteldrehungen im Uhrzeigersinn, die das Bild aufrecht stellen (Handyvideos).
+    turns: u8,
+    pixel_aspect: f32,
     scaler: Option<(scaling::Context, Pixel, u32, u32)>,
     decoded: Video,
     rgba: Video,
@@ -121,8 +130,76 @@ struct Source {
     last_pts: f64,
 }
 
-fn ratio(r: ffmpeg::Rational) -> f64 {
-    f64::from(r.numerator()) / f64::from(r.denominator().max(1))
+/// Drehung laut Container in Vierteldrehungen im Uhrzeigersinn.
+/// shortcut: Spiegelungen und schräge Winkel werden ignoriert, erst bei echtem Material nachrüsten.
+fn quarter_turns(stream: &ffmpeg::format::stream::Stream) -> u8 {
+    let Some(matrix) = stream
+        .side_data()
+        .find(|d| d.kind() == ffmpeg::packet::side_data::Type::DisplayMatrix)
+    else {
+        return 0;
+    };
+    let mut m = [0i32; 9];
+    for (v, b) in m.iter_mut().zip(matrix.data().as_chunks::<4>().0) {
+        *v = i32::from_ne_bytes(*b);
+    }
+    // SAFETY: `m` hat die verlangten 9 Einträge.
+    let ccw = unsafe { ffmpeg::ffi::av_display_rotation_get(m.as_ptr()) };
+    if ccw.is_finite() {
+        (-ccw / 90.0).round().rem_euclid(4.0) as u8
+    } else {
+        0
+    }
+}
+
+/// Kopiert ein Bild (Zeilenabstand `stride` Pixel) und dreht es dabei um `turns` Vierteldrehungen
+/// im Uhrzeigersinn.
+fn rotate(src: &[Color32], stride: usize, [w, h]: [usize; 2], turns: u8) -> ColorImage {
+    let rows = src.chunks(stride).take(h).map(|line| &line[..w]);
+    /// Kachelgröße: hält beim spaltenweisen Lesen beide Seiten im Prozessor-Cache.
+    const TILE: usize = 16;
+    /// Ein Kern allein schafft 4K nicht in Echtzeit.
+    const THREADS: usize = 4;
+    match turns {
+        1 | 3 => {
+            let mut out = vec![Color32::TRANSPARENT; w * h];
+            // Zeile `row` des Ergebnisses (Breite `h`) ist eine Spalte der Quelle.
+            let band_rows = w.div_ceil(THREADS).next_multiple_of(TILE);
+            thread::scope(|s| {
+                for (band, part) in out.chunks_mut(band_rows * h).enumerate() {
+                    s.spawn(move || {
+                        for (tile, lines) in part.chunks_mut(TILE * h).enumerate() {
+                            let first = band * band_rows + tile * TILE;
+                            for from in (0..h).step_by(TILE) {
+                                let to = (from + TILE).min(h);
+                                for (i, line) in lines.chunks_exact_mut(h).enumerate() {
+                                    let row = first + i;
+                                    for (col, px) in (from..to).zip(&mut line[from..to]) {
+                                        *px = if turns == 1 {
+                                            src[(h - 1 - col) * stride + row]
+                                        } else {
+                                            src[col * stride + (w - 1 - row)]
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+            ColorImage::new([h, w], out)
+        }
+        2 => {
+            let mut out = Vec::with_capacity(w * h);
+            rows.rev().for_each(|l| out.extend(l.iter().rev()));
+            ColorImage::new([w, h], out)
+        }
+        _ => {
+            let mut out = Vec::with_capacity(w * h);
+            rows.for_each(|l| out.extend_from_slice(l));
+            ColorImage::new([w, h], out)
+        }
+    }
 }
 
 /// Technische Angaben für die Codec-Anzeige.
@@ -131,6 +208,7 @@ fn describe(
     stream: &ffmpeg::format::stream::Stream,
     decoder: &ffmpeg::decoder::Video,
     codec: &str,
+    (turns, pixel_aspect): (u8, f32),
 ) -> (i32, Vec<(&'static str, String)>) {
     use std::ffi::CStr;
     // SAFETY: die Parameter gehören zum geöffneten Stream und leben mindestens so lange.
@@ -172,10 +250,14 @@ fn describe(
         };
         rows.push(("Profil", format!("{profile}{level}")));
     }
-    rows.push((
-        "Auflösung",
-        format!("{} × {}", decoder.width(), decoder.height()),
-    ));
+    let mut size = format!("{} × {}", decoder.width(), decoder.height());
+    if turns != 0 {
+        size += &format!(" · gedreht um {}°", u32::from(turns) * 90);
+    }
+    if (pixel_aspect - 1.0).abs() > 1e-3 {
+        size += &format!(" · Pixelformat {pixel_aspect:.3}:1").replace('.', ",");
+    }
+    rows.push(("Auflösung", size));
     let order = par.field_order as i32;
     // Wert wird in der Anzeige aus Container-Angabe und Bild zusammengesetzt.
     rows.push(("Bildfolge", String::new()));
@@ -252,11 +334,22 @@ impl Source {
             .best(Type::Video)
             .ok_or_else(|| anyhow!("Die Datei enthält keinen Videostream"))?;
         let stream_index = stream.index();
-        let time_base = ratio(stream.time_base());
-        let start = match stream.start_time() {
-            t if t == ffmpeg::ffi::AV_NOPTS_VALUE => 0.0,
-            t => t as f64 * time_base,
-        };
+        let (time_base, start) = index::stream_clock(&stream);
+        let turns = quarter_turns(&stream);
+        // SAFETY: Kontext und Stream sind gültig; ohne Frame gilt die Angabe aus Container/Codec.
+        let sar = ffmpeg::Rational::from(unsafe {
+            ffmpeg::ffi::av_guess_sample_aspect_ratio(
+                input.as_ptr().cast_mut(),
+                stream.as_ptr().cast_mut(),
+                std::ptr::null_mut(),
+            )
+        });
+        let mut pixel_aspect = ratio(sar) as f32;
+        if !(pixel_aspect.is_finite() && pixel_aspect > 0.0) {
+            pixel_aspect = 1.0;
+        } else if turns % 2 == 1 {
+            pixel_aspect = 1.0 / pixel_aspect;
+        }
         let mut fps = ratio(stream.avg_frame_rate());
         if !(fps.is_finite() && fps > 0.0) {
             fps = ratio(stream.rate());
@@ -268,7 +361,7 @@ impl Source {
             .context("Codec-Parameter ungültig")?;
         ctx.set_threading(ffmpeg::threading::Config {
             kind: ffmpeg::threading::Type::Frame,
-            count: env_usize("FRAMESCOPE_DECODE_THREADS", 0),
+            count: 0,
         });
         let decoder = ctx
             .decoder()
@@ -284,7 +377,8 @@ impl Source {
             0.0
         };
         let codec = decoder.id().name().to_string();
-        let (field_order, details) = describe(&input, &stream, &decoder, &codec);
+        let (field_order, details) =
+            describe(&input, &stream, &decoder, &codec, (turns, pixel_aspect));
         let info = VideoInfo {
             width,
             height,
@@ -301,6 +395,8 @@ impl Source {
             time_base,
             start,
             fps,
+            turns,
+            pixel_aspect,
             scaler: None,
             decoded: Video::empty(),
             rgba: Video::empty(),
@@ -318,7 +414,17 @@ impl Source {
 
     fn seek(&mut self, time: f64) -> Result<()> {
         let ts = ((time.max(0.0) + self.start) * AV_TIME_BASE) as i64;
-        self.input.seek(ts, ..ts).context("Seek fehlgeschlagen")?;
+        // MPEG-TS findet den ersten Keyframe nicht über die Zeit: an den Dateianfang springen.
+        // SAFETY: gültiger Kontext; schlägt der Byte-Sprung fehl, wird nach Zeit gesucht.
+        let at_start = time <= 0.0
+            && self.input.format().name() == "mpegts"
+            && unsafe {
+                let flags = ffmpeg::ffi::AVSEEK_FLAG_BYTE;
+                ffmpeg::ffi::av_seek_frame(self.input.as_mut_ptr(), -1, 0, flags) >= 0
+            };
+        if !at_start {
+            self.input.seek(ts, ..ts).context("Seek fehlgeschlagen")?;
+        }
         self.decoder.flush();
         self.eof_sent = false;
         Ok(())
@@ -362,8 +468,8 @@ impl Source {
         }
     }
 
-    /// Konvertiert den zuletzt dekodierten Frame nach RGBA.
-    fn convert_rgba(&mut self) -> Result<(usize, usize, Vec<u8>)> {
+    /// Konvertiert den zuletzt dekodierten Frame nach RGBA und stellt ihn aufrecht.
+    fn convert_rgba(&mut self) -> Result<ColorImage> {
         let (w, h, fmt) = (
             self.decoded.width(),
             self.decoded.height(),
@@ -388,17 +494,13 @@ impl Source {
             .context("Farbkonvertierung fehlgeschlagen")?;
 
         let (w, h) = (w as usize, h as usize);
-        let stride = self.rgba.stride(0);
-        let data = self.rgba.data(0);
-        let mut out = Vec::with_capacity(w * h * 4);
-        for row in 0..h {
-            let start = row * stride;
-            let line = data
-                .get(start..start + w * 4)
-                .ok_or_else(|| anyhow!("Ungültiger Frame-Puffer"))?;
-            out.extend_from_slice(line);
+        // RGBA ist opak (Alpha 255) → unmultiplied == premultiplied, direkter Cast.
+        let pixels: &[Color32] = bytemuck::cast_slice(self.rgba.data(0));
+        let stride = self.rgba.stride(0) / 4;
+        if stride < w || pixels.len() < stride * h {
+            return Err(anyhow!("Ungültiger Frame-Puffer"));
         }
-        Ok((w, h, out))
+        Ok(rotate(pixels, stride, [w, h], self.turns))
     }
 }
 
@@ -407,6 +509,8 @@ struct SeekState {
     serial: u64,
     /// Frames vor dieser Zeit werden nach einem Seek verworfen.
     skip_until: f64,
+    /// Position des letzten Seeks, solange sein erster Frame noch aussteht.
+    sought: Option<f64>,
 }
 
 impl SeekState {
@@ -415,7 +519,24 @@ impl SeekState {
         src.seek(from)?;
         self.serial = serial;
         self.skip_until = from;
+        self.sought = Some(from);
         Ok(())
+    }
+
+    /// Prüft den ersten Frame nach einem Seek (`None` = Stream-Ende). Manche Container (MPEG-TS)
+    /// landen hinter dem Ziel; dann wird schrittweise weiter vorn neu angesetzt.
+    fn retry_earlier(&mut self, src: &mut Source, first: Option<f64>) -> Result<bool> {
+        let Some(at) = self.sought.take() else {
+            return Ok(false);
+        };
+        if at <= 0.0 || first.is_some_and(|pts| pts <= self.skip_until + 2e-6) {
+            return Ok(false);
+        }
+        let back = ((self.skip_until - at) * 2.0).max(1.0);
+        let at = (self.skip_until - back).max(0.0);
+        src.seek(at)?;
+        self.sought = Some(at);
+        Ok(true)
     }
 }
 
@@ -429,6 +550,7 @@ fn run(
     let mut st = SeekState {
         serial: 0,
         skip_until: f64::NEG_INFINITY,
+        sought: None,
     };
     if ev_tx.send(Event::Opened(info)).is_err() {
         return Ok(());
@@ -449,7 +571,11 @@ fn run(
             st.apply(&mut src, c)?;
         }
 
-        let Some((pts, key)) = src.next_frame()? else {
+        let next = src.next_frame()?;
+        if st.retry_earlier(&mut src, next.map(|(pts, _)| pts))? {
+            continue;
+        }
+        let Some((pts, key)) = next else {
             if ev_tx.send(Event::Eof(st.serial)).is_err() {
                 return Ok(());
             }
@@ -463,15 +589,14 @@ fn run(
         if pts < st.skip_until {
             continue;
         }
-        let (width, height, rgba) = src.convert_rgba()?;
+        let image = Arc::new(src.convert_rgba()?);
         let frame = Event::Frame(Arc::new(Frame {
             serial: st.serial,
             pts,
             key,
             interlaced: src.is_interlaced(),
-            width,
-            height,
-            rgba,
+            image,
+            pixel_aspect: src.pixel_aspect,
         }));
         // Senden, aber auf Commands (Seek) reagieren, falls die Queue voll ist.
         select! {
@@ -520,7 +645,7 @@ fn set_colorspace(ctx: &mut scaling::Context, frame: &Video) {
 /// 5 s lang so schnell wie möglich und baut den Frame-Index. Kein Fenster, kein Ton.
 pub fn bench(path: &Path) -> Result<()> {
     let started = std::time::Instant::now();
-    let index = crate::index::scan(path)?;
+    let index = index::scan(path, || true)?;
     let scan_time = started.elapsed();
     let (mut src, info) = Source::open(path)?;
     let (mut frames, mut keys) = (0u64, 0u64);
@@ -542,4 +667,60 @@ pub fn bench(path: &Path) -> Result<()> {
         frames, secs, frames as f64 / secs, keys
     );
     Ok(())
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    pub fn media(name: &str) -> PathBuf {
+        let _ = ffmpeg::init();
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/media")
+            .join(name)
+    }
+
+    /// Alle Frames eines Testclips, von vorn bis hinten dekodiert (Referenz für Sprünge).
+    pub fn all_frames(name: &str) -> Vec<(f64, ColorImage)> {
+        let (mut src, _) = Source::open(&media(name)).unwrap();
+        let mut out = Vec::new();
+        while let Some((pts, _)) = src.next_frame().unwrap() {
+            out.push((pts, src.convert_rgba().unwrap()));
+        }
+        out
+    }
+
+    #[test]
+    fn rotation_and_pixel_aspect_are_read() {
+        // 160×96, im Container um 90° gegen den Uhrzeigersinn gedreht.
+        let (src, _) = Source::open(&media("rot.mp4")).unwrap();
+        assert_eq!((src.turns, src.pixel_aspect), (3, 1.0));
+        assert_eq!(all_frames("rot.mp4")[0].1.size, [96, 160]);
+        // 160×96 als 16:9 gekennzeichnet → Pixel sind 16/15 so breit wie hoch.
+        let (src, _) = Source::open(&media("ts.ts")).unwrap();
+        assert!((src.pixel_aspect - 16.0 / 15.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rotate_quarter_turns() {
+        // 2×3:  a b      im Uhrzeigersinn:  e c a
+        //       c d                         f d b
+        //       e f
+        // Zeilenabstand 3: je ein Füllpixel „-“ am Zeilenende.
+        let px = |s: &str| -> Vec<Color32> { s.bytes().map(Color32::from_gray).collect() };
+        for (turns, size, want) in [
+            (0, [2, 3], "abcdef"),
+            (1, [3, 2], "ecafdb"),
+            (2, [2, 3], "fedcba"),
+            (3, [3, 2], "bdface"),
+        ] {
+            let got = rotate(&px("ab-cd-ef-"), 3, [2, 3], turns);
+            assert_eq!((got.size, got.pixels), (size, px(want)), "{turns}");
+        }
+    }
+
+    #[test]
+    fn index_scan_stops_when_video_is_closed() {
+        assert!(index::scan(&media("cut.mp4"), || false).is_err());
+    }
 }

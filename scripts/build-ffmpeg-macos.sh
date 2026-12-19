@@ -5,12 +5,15 @@ set -euo pipefail
 
 PREFIX="${1:?Zielordner fehlt}"
 VERSION="${2:-${FFMPEG_VERSION:-9.0.2}}"
+# Gehört zu VERSION (gegen die Signatur von ffmpeg.org geprüft); bei neuer Version mit ändern.
+SHA256="8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
 ARCH="$(uname -m)"                     # arm64 | x86_64 (nativer Build)
 WORK="$(mktemp -d)"
 URL="https://ffmpeg.org/releases/ffmpeg-${VERSION}.tar.xz"
 
 echo "FFmpeg ${VERSION} (${ARCH}) -> ${PREFIX}"
 curl -fsSL "$URL" -o "$WORK/ffmpeg.tar.xz"
+echo "$SHA256  $WORK/ffmpeg.tar.xz" | shasum -a 256 -c -
 tar -xf "$WORK/ffmpeg.tar.xz" -C "$WORK"
 cd "$WORK/ffmpeg-${VERSION}"
 

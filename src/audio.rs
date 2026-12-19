@@ -5,6 +5,7 @@
 //! Channel an den cpal-Callback. Der Callback zählt die tatsächlich ausgegebenen
 //! Samples und stellt daraus die Wiedergabezeit bereit (Audio = Master-Clock).
 
+use crate::index::{ratio, stream_clock};
 use anyhow::{anyhow, Context as _, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossbeam_channel::{bounded, select, unbounded, Receiver, Sender, TryRecvError};
@@ -13,7 +14,7 @@ use ffmpeg::{format, format::sample::Type as SampleType, format::Sample, media::
 use ffmpeg::{util::frame::audio::Audio as AudioFrame, ChannelLayout};
 use ffmpeg_next as ffmpeg;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,12 +31,18 @@ struct Chunk {
     data: Vec<f32>,
 }
 
+/// Zustand der Tonspur: wird noch geöffnet, vorhanden, oder nicht (mehr) verfügbar.
+const OPENING: u8 = 0;
+const READY: u8 = 1;
+const GONE: u8 = 2;
+
 enum Cmd {
     Seek { serial: u64, time: f64 },
 }
 
 /// Zwischen UI, Callback und Decoder geteilter Zustand.
 struct Shared {
+    track: AtomicU8,
     volume: AtomicU32,
     muted: AtomicBool,
     playing: AtomicBool,
@@ -60,9 +67,10 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    /// Startet die Audioausgabe. `None`, wenn kein Audiostream oder Gerät vorhanden ist.
+    /// Startet die Audioausgabe. `None`, wenn kein Ausgabegerät vorhanden ist. Ob die Datei eine
+    /// Tonspur hat, zeigt sich erst im Hintergrund (`is_ready`/`is_gone`), damit langsame Laufwerke
+    /// die Oberfläche nicht blockieren.
     pub fn start(path: &Path, volume: f32, muted: bool) -> Option<Self> {
-        has_audio_stream(path).then_some(())?;
         let device = cpal::default_host().default_output_device()?;
         let config = device.default_output_config().ok()?;
         let rate = config.sample_rate();
@@ -70,6 +78,7 @@ impl AudioEngine {
         let format = config.sample_format();
 
         let shared = Arc::new(Shared {
+            track: AtomicU8::new(OPENING),
             volume: AtomicU32::new(volume.to_bits()),
             muted: AtomicBool::new(muted),
             playing: AtomicBool::new(false),
@@ -84,12 +93,13 @@ impl AudioEngine {
         let (chunk_tx, chunk_rx) = bounded(CHUNK_QUEUE);
         let (cmd_tx, cmd_rx) = unbounded();
 
-        let thread_path = path.to_path_buf();
+        let (thread_path, state) = (path.to_path_buf(), shared.clone());
         thread::Builder::new()
             .name("audio-decoder".into())
             .spawn(move || {
-                // Fehler (z. B. exotischer Codec) → Video läuft ohne Ton weiter.
-                let _ = decode_loop(&thread_path, rate, &cmd_rx, &chunk_tx);
+                // Keine Tonspur oder Fehler (z. B. exotischer Codec) → Video läuft ohne Ton weiter.
+                let _ = decode_loop(&thread_path, rate, &state, &cmd_rx, &chunk_tx);
+                state.track.store(GONE, Relaxed);
             })
             .ok()?;
 
@@ -114,6 +124,20 @@ impl AudioEngine {
             cmd: cmd_tx,
             _stream: stream,
         })
+    }
+
+    /// Tonspur gefunden und geöffnet?
+    pub fn is_ready(&self) -> bool {
+        self.shared.track.load(Relaxed) == READY
+    }
+
+    /// Keine Tonspur vorhanden oder Ton ausgefallen?
+    pub fn is_gone(&self) -> bool {
+        self.shared.track.load(Relaxed) == GONE
+    }
+
+    pub fn is_playing(&self) -> bool {
+        self.shared.playing.load(Relaxed)
     }
 
     pub fn set_volume(&self, v: f32) {
@@ -168,10 +192,6 @@ impl AudioEngine {
                 .as_secs_f64(),
         )
     }
-}
-
-fn has_audio_stream(path: &Path) -> bool {
-    format::input(path).is_ok_and(|i| i.streams().best(Type::Audio).is_some())
 }
 
 /// Wandelt den internen f32-Stereo-Strom in das Gerätesampleformat.
@@ -296,10 +316,6 @@ struct AudioSource {
     skip_until: f64,
 }
 
-fn ratio(r: ffmpeg::Rational) -> f64 {
-    f64::from(r.numerator()) / f64::from(r.denominator().max(1))
-}
-
 impl AudioSource {
     fn open(path: &Path, rate: u32) -> Result<Self> {
         let input = format::input(path).context("Audio: Datei nicht lesbar")?;
@@ -315,15 +331,7 @@ impl AudioSource {
         let start = input
             .streams()
             .best(Type::Video)
-            .map(|v| v.start_time())
-            .filter(|&t| t != ffmpeg::ffi::AV_NOPTS_VALUE)
-            .map_or(0.0, |t| {
-                let tb = input
-                    .streams()
-                    .best(Type::Video)
-                    .map_or(0.0, |v| ratio(v.time_base()));
-                t as f64 * tb
-            });
+            .map_or(0.0, |v| stream_clock(&v).1);
         Ok(Self {
             stream_index: stream.index(),
             time_base: ratio(stream.time_base()),
@@ -459,8 +467,15 @@ impl AudioSource {
     }
 }
 
-fn decode_loop(path: &Path, rate: u32, cmd_rx: &Receiver<Cmd>, tx: &Sender<Chunk>) -> Result<()> {
+fn decode_loop(
+    path: &Path,
+    rate: u32,
+    state: &Shared,
+    cmd_rx: &Receiver<Cmd>,
+    tx: &Sender<Chunk>,
+) -> Result<()> {
     let mut src = AudioSource::open(path, rate)?;
+    state.track.store(READY, Relaxed);
     let mut serial = 0u64;
     loop {
         // Nur das jeweils letzte Seek zählt.

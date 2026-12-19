@@ -5,6 +5,28 @@ Alle nennenswerten Änderungen an FrameScope. Das Format folgt
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-19
+
+### Behoben
+- **Framezahl bei geschnittenen MP4/MOV.** Unsichtbare Vorlauf-Bilder wurden mitgezählt; alle Nummern waren dadurch verschoben.
+- **Springen in MPEG-TS** erreicht jetzt auch die Bilder am Dateianfang.
+- **Gedrehte Videos und nicht quadratische Pixel** (Handy-Hochformat, PAL-Breitbild) werden richtig dargestellt, auch bei Safe-Area-Ebenen und Originalgröße. Der PNG-Export ist aufrecht, behält aber die Pixelzahl der Datei.
+- **Ton von Video B** läuft im Vergleich passend zum Bild, auch mit Versatz.
+- Im Vergleich startet Video B auch dann mit, wenn andere Sync-Fenster laufen, und beginnt nach einer Pause ohne Verzögerung.
+- Ein Loop auf Video B wird beim Koppeln ausgeschaltet; vorher blieb B darin hängen.
+- PNG-Export in den Standardordner überschreibt nichts mehr, sondern hängt `_2`, `_3`, … an.
+- Video B läuft flüssig, wenn bei gelöster Kopplung nur B spielt; ein Klick ins Bild steuert dann ebenfalls das aktive Video.
+- Beim Öffnen eines neuen Videos A wird der alte Versatz verworfen.
+- Ziehen am Lautstärkeregler hebt „stumm“ wieder auf.
+- Das Fenster friert beim Öffnen von langsamen Laufwerken nicht mehr durch die Tonsuche ein; geschlossene Videos werden nicht weiter im Hintergrund gelesen.
+
+### Geändert
+- Weniger Kopieraufwand pro Bild (4K: rund 33 MB weniger).
+- FFmpeg-Downloads in der CI werden gegen eine feste SHA256-Prüfsumme geprüft.
+
+### Entfernt
+- Diagnose-Schalter `FRAMESCOPE_DECODE_THREADS`, `FRAMESCOPE_QUEUE` und `FRAMESCOPE_UI_PRIO` (ohne messbare Wirkung).
+
 ## [0.8.0] - 2026-12-18
 
 ### Hinzugefügt

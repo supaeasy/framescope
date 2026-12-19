@@ -139,7 +139,8 @@ impl PlayerApp {
             true,
         ));
         if let Some(c) = self.compare.as_mut() {
-            c.invalidate();
+            // Der Versatz galt für das bisherige Videopaar.
+            c.reset_offset();
         }
     }
 
@@ -443,11 +444,11 @@ impl PlayerApp {
 
     /// Fenster auf die Originalgröße des Videos setzen (1 Videopixel = 1 Bildschirmpixel).
     fn fit_window_to_video(&mut self, ctx: &egui::Context) {
-        let Some((w, h)) = self
+        let Some(size) = self
             .player
             .as_ref()
-            .and_then(|p| p.info.as_ref())
-            .map(|i| (i.width, i.height))
+            .and_then(|p| p.current.as_ref())
+            .map(|f| f.display_size().round())
         else {
             self.toast(ctx, "Kein Video geladen", true);
             return;
@@ -456,10 +457,7 @@ impl PlayerApp {
             self.toast(ctx, "Erst Vollbild beenden (F)", true);
             return;
         }
-        let (want_w, want_h) = (
-            i32::try_from(w).unwrap_or(i32::MAX),
-            i32::try_from(h).unwrap_or(i32::MAX),
-        );
+        let (want_w, want_h) = (size.x as i32, size.y as i32);
         if !cfg!(windows) {
             // Ohne Win32: Größe über egui setzen (Punkte = Pixel / Skalierung), passend zum Monitor.
             let ppp = ctx.pixels_per_point();
@@ -522,7 +520,17 @@ impl PlayerApp {
 
         std::thread::spawn(move || {
             let (target, remember) = match (&default_dir, ask) {
-                (Some(dir), false) => (Some(dir.join(&name)), false),
+                (Some(dir), false) => match export::reserve(dir, &name) {
+                    Ok(path) => (Some(path), false),
+                    Err(e) => {
+                        let _ = tx.send(Msg::Toast {
+                            text: format!("{e:#}"),
+                            error: true,
+                        });
+                        ctx.request_repaint();
+                        return;
+                    }
+                },
                 _ => {
                     let mut dialog = rfd::FileDialog::new()
                         .set_file_name(&name)
@@ -534,14 +542,11 @@ impl PlayerApp {
                 }
             };
             let Some(path) = target else { return };
-            let msg = match export::save_png(&path, frame.width, frame.height, frame.rgba.clone()) {
+            let [w, h] = frame.image.size;
+            let rgba = bytemuck::cast_slice(&frame.image.pixels).to_vec();
+            let msg = match export::save_png(&path, w, h, rgba) {
                 Ok(()) => Msg::Toast {
-                    text: format!(
-                        "Frame {number} gespeichert ({}×{}): {}",
-                        frame.width,
-                        frame.height,
-                        path.display()
-                    ),
+                    text: format!("Frame {number} gespeichert ({w}×{h}): {}", path.display()),
                     error: false,
                 },
                 Err(e) => Msg::Toast {
@@ -864,15 +869,18 @@ impl PlayerApp {
         // umgeschaltet, deshalb hier zurückschalten).
         if resp.double_clicked() {
             self.set_fullscreen(ctx, !self.fullscreen);
-            if let Some(p) = self.player.as_mut() {
+            if let Some(p) = self.nav_player() {
                 p.toggle();
             }
         } else if resp.clicked() {
-            if let Some(p) = self.player.as_mut() {
+            if let Some(p) = self.nav_player() {
                 p.toggle();
             }
         }
-        let Some(tex_a) = self.texture.clone() else {
+        let (Some(tex_a), Some(size_a)) = (
+            self.texture.clone(),
+            self.uploaded.as_ref().map(|f| f.display_size()),
+        ) else {
             return;
         };
         let painter = ui.painter().clone();
@@ -888,7 +896,7 @@ impl PlayerApp {
             .map_or_else(String::new, |p| file_label(&p.path));
 
         let Some(c) = self.compare.as_mut() else {
-            let rect = compare::fit(full, tex_a.size_vec2());
+            let rect = compare::fit(full, size_a);
             painter.image(tex_a.id(), rect, compare::FULL_UV, Color32::WHITE);
             safezone::draw(&painter, rect, self.safe);
             return;
@@ -910,7 +918,7 @@ impl PlayerApp {
 
         match c.mode {
             compare::Mode::Wipe => {
-                let rect = compare::fit(full, tex_a.size_vec2());
+                let rect = compare::fit(full, size_a);
                 painter.image(tex_a.id(), rect, compare::FULL_UV, Color32::WHITE);
                 if split_drag {
                     if let Some(x) = pointer_x {
@@ -968,7 +976,7 @@ impl PlayerApp {
                 let mid = full.center().x;
                 let left = Rect::from_min_max(full.min, egui::pos2(mid - 1.0, full.max.y));
                 let right = Rect::from_min_max(egui::pos2(mid + 1.0, full.min.y), full.max);
-                let rect_a = compare::fit(left, tex_a.size_vec2());
+                let rect_a = compare::fit(left, size_a);
                 painter.image(tex_a.id(), rect_a, compare::FULL_UV, Color32::WHITE);
                 safezone::draw(&painter, rect_a, safe);
                 chip(
@@ -977,8 +985,10 @@ impl PlayerApp {
                     Align2::LEFT_TOP,
                     &format!("A  {name_a}"),
                 );
-                if let Some(tb) = &tex_b {
-                    let rect_b = compare::fit(right, tb.size_vec2());
+                if let (Some(tb), Some(size_b)) =
+                    (&tex_b, c.uploaded.as_ref().map(|f| f.display_size()))
+                {
+                    let rect_b = compare::fit(right, size_b);
                     painter.image(tb.id(), rect_b, compare::FULL_UV, Color32::WHITE);
                     safezone::draw(&painter, rect_b, safe);
                     chip(
@@ -994,7 +1004,7 @@ impl PlayerApp {
                 );
             }
             compare::Mode::Blend => {
-                let rect = compare::fit(full, tex_a.size_vec2());
+                let rect = compare::fit(full, size_a);
                 painter.image(tex_a.id(), rect, compare::FULL_UV, Color32::WHITE);
                 if split_drag {
                     if let Some(x) = pointer_x {
@@ -1746,6 +1756,9 @@ impl PlayerApp {
                                 let mut vol = *volume;
                                 if ui::volume_bar(ui, &mut vol, all_silent) {
                                     *volume = vol;
+                                    if all_silent {
+                                        *muted = false;
+                                    }
                                 }
                                 let glyph = |silent: bool| {
                                     ui::Glyph::Regular(if silent || *volume <= 0.0 {
@@ -1944,7 +1957,9 @@ impl eframe::App for PlayerApp {
         if moved {
             self.last_activity = time;
         }
-        let playing = self.player.as_ref().is_some_and(|p| p.playing);
+        // Bei gelöster Kopplung kann auch nur B laufen.
+        let playing = self.player.as_ref().is_some_and(|p| p.playing)
+            || self.compare.as_ref().is_some_and(|c| c.player.playing);
         let controls_visible =
             !playing || self.player.is_none() || time - self.last_activity < CONTROLS_TIMEOUT;
 
@@ -2017,9 +2032,7 @@ fn upload(
     if tex.is_some() && uploaded.as_ref().is_some_and(|u| Arc::ptr_eq(u, frame)) {
         return;
     }
-    // RGBA ist opak (Alpha 255) → unmultiplied == premultiplied, direkter Cast ohne Pixelschleife.
-    let pixels: Vec<Color32> = bytemuck::cast_slice(&frame.rgba).to_vec();
-    let image = egui::ColorImage::new([frame.width, frame.height], pixels);
+    let image = frame.image.clone();
     match tex.as_mut() {
         Some(t) => t.set(image, TextureOptions::LINEAR),
         None => *tex = Some(ctx.load_texture(name, image, TextureOptions::LINEAR)),

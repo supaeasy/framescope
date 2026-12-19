@@ -5,6 +5,7 @@
 //! auch bei variabler Framerate (VFR) exakt, da jede Paket-PTS genau ein Frame ist.
 
 use anyhow::{anyhow, Context as _, Result};
+use ffmpeg::packet::Ref as _;
 use ffmpeg_next as ffmpeg;
 use std::path::Path;
 
@@ -102,23 +103,40 @@ impl FrameIndex {
     }
 }
 
+pub fn ratio(r: ffmpeg::Rational) -> f64 {
+    f64::from(r.numerator()) / f64::from(r.denominator().max(1))
+}
+
+/// Zeitbasis und Startzeit (Sekunden) eines Streams. Index, Bild und Ton müssen exakt gleich
+/// rechnen, sonst findet ein Sprung sein Bild nicht.
+pub fn stream_clock(stream: &ffmpeg::format::stream::Stream) -> (f64, f64) {
+    let time_base = ratio(stream.time_base());
+    let start = match stream.start_time() {
+        t if t == ffmpeg::ffi::AV_NOPTS_VALUE => 0.0,
+        t => t as f64 * time_base,
+    };
+    (time_base, start)
+}
+
 /// Liest alle Videopakete der Datei und baut den Index (kein Decoding).
-pub fn scan(path: &Path) -> Result<FrameIndex> {
+/// Bricht ab, sobald `wanted` `false` liefert (Video geschlossen).
+pub fn scan(path: &Path, wanted: impl Fn() -> bool) -> Result<FrameIndex> {
     let mut input = ffmpeg::format::input(path).context("Index: Datei nicht lesbar")?;
     let stream = input
         .streams()
         .best(ffmpeg::media::Type::Video)
         .ok_or_else(|| anyhow!("Index: kein Videostream"))?;
     let index = stream.index();
-    let tb = stream.time_base();
-    let time_base = f64::from(tb.numerator()) / f64::from(tb.denominator().max(1));
-    let start = match stream.start_time() {
-        t if t == ffmpeg::ffi::AV_NOPTS_VALUE => 0.0,
-        t => t as f64 * time_base,
-    };
+    let (time_base, start) = stream_clock(&stream);
     let mut packets = Vec::with_capacity(4096);
     for (s, p) in input.packets() {
-        if s.index() != index {
+        if !wanted() {
+            return Err(anyhow!("Index: abgebrochen"));
+        }
+        // SAFETY: `p` ist ein gültiges, gerade gelesenes Paket.
+        let flags = unsafe { (*p.as_ptr()).flags };
+        // Verworfene Pakete (Vorlauf geschnittener MP4/MOV) zeigt der Decoder nie an.
+        if s.index() != index || flags & ffmpeg::ffi::AV_PKT_FLAG_DISCARD != 0 {
             continue;
         }
         if let Some(ts) = p.pts().or_else(|| p.dts()) {

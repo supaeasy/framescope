@@ -17,12 +17,41 @@ const EPS: f64 = 1e-6;
 const AUDIO_START_WAIT: f64 = 0.4;
 /// Ab dieser Abweichung (Sekunden) zwischen Ton und angezeigtem Frame wird der Ton neu ausgerichtet.
 const AUDIO_ALIGN_TOLERANCE: f64 = 0.08;
+/// Vorhalt (Sekunden), mit dem Ton nach einem Sprung auf die fremde Uhr wartet.
+const AUDIO_LEAD: f64 = 0.15;
+/// So lange (Sekunden) darf der Ton nach Start oder Sprung anlaufen, bevor neu ausgerichtet wird.
+const AUDIO_SETTLE: f64 = 0.5;
 /// Speicherbudget für den Frame-Cache (rückwärts Schritte ohne neues Decodieren).
 const CACHE_BUDGET: usize = 256 * 1024 * 1024;
 /// So weit (in Frames) darf der Decoder vorwärts „durchlaufen“, bevor ein Seek günstiger ist.
 const MAX_WAIT_FRAMES: usize = 120;
 /// Bis zu so viele Frames darf ein laufendes Ziel verlängert werden, ohne neu zu suchen.
 const EXTEND_FRAMES: usize = 12;
+
+/// Was der Ton tun soll, wenn das Video einer fremden Uhr folgt (Video B im Vergleich).
+#[derive(Debug, PartialEq)]
+enum Chase {
+    Play,
+    Wait,
+    Seek(f64),
+}
+
+/// `pos`: Tonposition, `clock`: Sollzeit, `running`: Ton läuft, `settled`: letzter Start/Sprung ist
+/// lange genug her, um erneut zu springen.
+fn chase(pos: f64, clock: f64, running: bool, settled: bool) -> Chase {
+    let goal = (clock + AUDIO_LEAD).max(0.0);
+    let far = pos < clock - AUDIO_ALIGN_TOLERANCE || pos > clock + 1.0;
+    if far && settled && (pos - goal).abs() > AUDIO_ALIGN_TOLERANCE {
+        return Chase::Seek(goal);
+    }
+    // Zu weit voraus: anhalten, bis die Uhr den Ton eingeholt hat.
+    let slack = if running { AUDIO_ALIGN_TOLERANCE } else { 0.0 };
+    if pos > clock + slack {
+        Chase::Wait
+    } else {
+        Chase::Play
+    }
+}
 
 pub struct Player {
     handle: DecoderHandle,
@@ -72,6 +101,8 @@ pub struct Player {
     cache: VecDeque<Arc<Frame>>,
     eof: bool,
     audio: Option<AudioEngine>,
+    /// Letzter Start oder Sprung des Tons beim Folgen einer fremden Uhr.
+    audio_since: Instant,
     pub volume: f32,
     pub muted: bool,
 }
@@ -183,6 +214,7 @@ impl Player {
             cache: VecDeque::new(),
             eof: false,
             audio,
+            audio_since: Instant::now(),
             volume,
             muted,
         }
@@ -237,6 +269,12 @@ impl Player {
     pub fn poll(&mut self) -> bool {
         if let Ok(idx) = self.handle.index.try_recv() {
             self.index = Some(idx);
+        }
+        if self.audio.as_ref().is_some_and(AudioEngine::is_gone) {
+            // Ohne Ton läuft die Systemuhr ab der aktuellen Position weiter.
+            self.base_pos = self.position();
+            self.base_time = Instant::now();
+            self.audio = None;
         }
         if let Some(at) = self.pending_start {
             if Instant::now() >= at && self.target.is_none() {
@@ -425,7 +463,7 @@ impl Player {
             .current
             .as_ref()
             .or(self.cache.back())
-            .map_or(1, |f| f.rgba.len().max(1));
+            .map_or(1, |f| (f.image.pixels.len() * 4).max(1));
         (CACHE_BUDGET / bytes).clamp(2, 48)
     }
 
@@ -605,6 +643,9 @@ impl Player {
     /// Richtet den Ton auf die Zeit `pts` aus, falls er an einer anderen Stelle steht. Das passiert,
     /// wenn das Video ohne Seek nachgeholt wurde (Decoder läuft vorwärts oder Frame aus dem Cache).
     fn align_audio(&self, pts: f64) {
+        if self.external_clock.is_some() {
+            return; // `sync_audio` richtet den Ton an der fremden Uhr aus
+        }
         if let Some(a) = &self.audio {
             if (a.position_hint() - pts).abs() > AUDIO_ALIGN_TOLERANCE {
                 crate::dlog::log(|| {
@@ -616,10 +657,22 @@ impl Player {
     }
 
     /// Ton läuft nur, wenn abgespielt wird und der Zielframe bereits angezeigt ist.
-    fn sync_audio(&self) {
-        if let Some(a) = &self.audio {
-            a.set_playing(self.playing && self.target.is_none());
+    fn sync_audio(&mut self) {
+        let Some(a) = &self.audio else { return };
+        let mut play = self.playing && self.target.is_none();
+        if let (true, Some(clock)) = (play, self.external_clock) {
+            let pos = a.clock().unwrap_or(a.position_hint());
+            let settled = self.audio_since.elapsed().as_secs_f64() > AUDIO_SETTLE;
+            let action = chase(pos, clock, a.is_playing(), settled);
+            play = action == Chase::Play;
+            if let Chase::Seek(to) = action {
+                a.seek(to);
+            }
+            if matches!(action, Chase::Seek(_)) || (play && !a.is_playing()) {
+                self.audio_since = Instant::now();
+            }
         }
+        a.set_playing(play);
     }
 
     /// Führt gerade die Audio-Clock die Wiedergabe?
@@ -630,7 +683,7 @@ impl Player {
     }
 
     pub fn has_audio(&self) -> bool {
-        self.audio.is_some()
+        self.audio.as_ref().is_some_and(AudioEngine::is_ready)
     }
 
     pub fn set_volume(&mut self, v: f32) {
@@ -650,26 +703,8 @@ impl Player {
     /// Richtet den Player hart auf `t`/`playing` aus (Vergleichsmodus, bei jeder Aktion des Masters).
     /// Rückgabe `false`: noch nicht vollständig ausgeführt (Index fehlt) – später erneut aufrufen.
     pub fn mirror(&mut self, t: f64, playing: bool) -> bool {
-        if playing {
-            let was_playing = self.playing;
-            let dur = self.duration();
-            let t = if dur > 0.0 {
-                t.clamp(0.0, dur)
-            } else {
-                t.max(0.0)
-            };
-            self.seek_time(t + self.seek_latency);
-            if !was_playing {
-                self.set_playing(true);
-            }
-            true
-        } else {
-            if self.playing {
-                self.set_playing(false);
-            }
-            self.follow(t, false, 0.0, true, None);
-            self.index.is_some()
-        }
+        self.follow(t, playing, 0.0, true, None);
+        playing || self.index.is_some()
     }
 
     /// Steht der Player ruhig auf dem Frame zur Zeit `t`, und liegt der Decoder-Strom direkt dahinter?
@@ -706,6 +741,8 @@ impl Player {
         start_at: Option<Instant>,
     ) -> bool {
         let dur = self.duration();
+        // Nach einem Sprung beim Abspielen: um die Seek-Dauer vorhalten (`seek_time` begrenzt selbst).
+        let ahead = t + self.seek_latency;
         let t = if dur > 0.0 {
             t.clamp(0.0, dur)
         } else {
@@ -745,7 +782,7 @@ impl Player {
                 return false;
             }
             let was_playing = self.playing;
-            self.seek_time(t + self.seek_latency);
+            self.seek_time(ahead);
             if !was_playing {
                 self.set_playing(true);
             }
@@ -787,5 +824,69 @@ impl Player {
             }
         }
         self.set_playing(!self.playing);
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use crate::decoder::tests::{all_frames, media};
+    use std::time::Duration;
+
+    /// Pollt, bis `done` gilt (höchstens 10 s).
+    fn wait(p: &mut Player, done: impl Fn(&Player) -> bool) {
+        let t = Instant::now();
+        while !done(p) {
+            assert!(t.elapsed() < Duration::from_secs(10), "Zeit abgelaufen");
+            p.poll();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Öffnet einen Testclip ohne Ton und hält ihn am ersten Frame an.
+    pub fn open(name: &str) -> Player {
+        let mut p = Player::new(media(name), || {}, 0.0, true, false);
+        wait(&mut p, |p| p.index.is_some() && p.current.is_some());
+        p.goto_frame(0);
+        wait(&mut p, |p| p.target.is_none());
+        p
+    }
+
+    /// Jeder Sprung muss genau das Bild zeigen, das beim Durchlauf von vorn an dieser Stelle kommt.
+    #[test]
+    fn seeks_are_frame_accurate() {
+        for name in ["ts.ts", "cut.mp4"] {
+            let all = all_frames(name);
+            let mut p = open(name);
+            assert_eq!(p.frame_count(), Some(all.len()), "{name}: Anzahl Frames");
+            // Schrittweite teilerfremd zur Länge: jede Nummer kommt einmal, vor und zurück.
+            for k in 0..all.len() {
+                let n = (k * 37 + 13) % all.len();
+                p.cache.clear();
+                p.goto_frame(n);
+                wait(&mut p, |p| p.target.is_none());
+                assert_eq!(p.frame_no(), Some(n), "{name}: Nummer");
+                let shown = p.current.as_ref().unwrap();
+                assert!(
+                    *shown.image == all[n].1,
+                    "{name}: falsches Bild bei Frame {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn audio_chases_foreign_clock() {
+        // Passt: spielen, auch mit kleiner Abweichung.
+        assert_eq!(chase(5.0, 5.0, false, true), Chase::Play);
+        assert_eq!(chase(5.05, 5.0, true, true), Chase::Play);
+        // Voraus: warten. Auch vor dem Anfang von B (negativer Versatz), ohne zu springen.
+        assert_eq!(chase(5.15, 5.0, false, true), Chase::Wait);
+        assert_eq!(chase(5.2, 5.0, true, true), Chase::Wait);
+        assert_eq!(chase(0.0, -2.0, false, true), Chase::Wait);
+        // Hinterher oder weit weg: springen, aber erst, wenn der letzte Sprung angelaufen ist.
+        assert_eq!(chase(4.0, 5.0, true, true), Chase::Seek(5.0 + AUDIO_LEAD));
+        assert_eq!(chase(9.0, 5.0, false, true), Chase::Seek(5.0 + AUDIO_LEAD));
+        assert_eq!(chase(4.0, 5.0, true, false), Chase::Play);
     }
 }

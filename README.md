@@ -227,9 +227,8 @@ Der Decoder schafft deutlich mehr als nötig (z. B. 4K: ~100 Frames/s inkl. RGBA
 **Ruckelt es?** Rechts neben dem Frame-Zähler erscheint in Rot `N verworfen · M× Decoder zu langsam`, sobald Frames
 ausfallen. *Verworfen* heißt: die Anzeige kam nicht hinterher (Oberfläche/Grafik, z. B. viele Fenster bei 60 fps auf
 einem 60-Hz-Monitor); *Decoder zu langsam* heißt: der nächste Frame war nicht rechtzeitig dekodiert (Auflösung, Codec,
-Bitrate). Zum Eingrenzen gibt es Umgebungsvariablen (vor dem Start setzen): `FRAMESCOPE_NO_VSYNC=1` (ohne V-Sync,
-nur zur Diagnose), `FRAMESCOPE_DECODE_THREADS=<n>` (Decoder-Threads), `FRAMESCOPE_QUEUE=<n>` (Frames Vorlauf) und
-`FRAMESCOPE_UI_PRIO=1` (Oberfläche höher priorisieren). Mit `FRAMESCOPE_LOG=1` schreibt jedes Fenster ein
+Bitrate). Zum Eingrenzen gibt es die Umgebungsvariable `FRAMESCOPE_NO_VSYNC=1` (ohne V-Sync,
+nur zur Diagnose, vor dem Start setzen). Mit `FRAMESCOPE_LOG=1` schreibt jedes Fenster ein
 Ereignisprotokoll `framescope-log-<PID>.txt` (Sync-Nachrichten, Seeks, Start/Stopp) neben die EXE.
 
 Entwickler-Hilfen: `framescope.exe --version`, `--bench <datei>` (Decoder-Durchsatz und Index, ohne Fenster),

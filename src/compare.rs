@@ -39,8 +39,9 @@ pub struct Compare {
     pub mode: Mode,
     /// Position des Schiebers (0..=1): Wipe = Trennlinie, Blend = Deckkraft von B.
     pub split: f32,
-    /// Zuletzt an B weitergegebener Ereigniszähler von A (`u64::MAX` = noch nichts übertragen).
-    seen_events: u64,
+    /// Zuletzt an B weitergegebener Stand von A: Ereigniszähler und „spielt“ (`None` = noch nichts).
+    /// Ein angekündigter Sync-Start ändert nur „spielt“, nicht den Zähler.
+    seen: Option<(u64, bool)>,
     /// B folgt A (sonst laufen beide unabhängig, z. B. um B an eine Stelle zu spulen).
     pub linked: bool,
     /// Versatz in Sekunden: B steht auf `A + offset` (gesetzt beim erneuten Koppeln).
@@ -59,7 +60,7 @@ impl Compare {
             uploaded: None,
             mode: Mode::Wipe,
             split: 0.5,
-            seen_events: u64::MAX,
+            seen: None,
             linked: true,
             offset: 0.0,
             active_b: false,
@@ -69,7 +70,7 @@ impl Compare {
 
     /// Erzwingt eine neue Ausrichtung an A (z. B. nach Öffnen eines anderen Videos A).
     pub fn invalidate(&mut self) {
-        self.seen_events = u64::MAX;
+        self.seen = None;
     }
 
     /// B an A ausrichten: bei jeder Aktion von A hart, dazwischen läuft B auf der Uhr von A.
@@ -84,8 +85,13 @@ impl Compare {
             _ => a.position(),
         };
         let t = base + self.offset;
-        if a.events != self.seen_events && self.player.mirror(t, a.playing) {
-            self.seen_events = a.events;
+        if a.playing && !self.player.playing {
+            // Vor dem Start setzen, damit der Ton von B gleich nach dieser Uhr startet.
+            self.player.external_clock = Some(t);
+        }
+        let state = Some((a.events, a.playing));
+        if state != self.seen && self.player.mirror(t, a.playing) {
+            self.seen = state;
         }
         self.player.external_clock = a.playing.then_some(t);
     }
@@ -99,16 +105,17 @@ impl Compare {
     /// Wieder koppeln: der aktuelle Abstand der angezeigten Frames wird zum Versatz.
     pub fn link(&mut self, a: &Player) {
         let pos = |p: &Player| p.current.as_ref().map_or(p.position(), |f| f.pts);
-        self.offset = pos(&self.player) - pos(a);
-        self.linked = true;
-        self.active_b = false;
-        self.invalidate();
+        let offset = pos(&self.player) - pos(a);
+        self.reset_offset();
+        self.offset = offset;
     }
 
     /// Versatz verwerfen und wieder synchron ab gleicher Zeit koppeln.
     pub fn reset_offset(&mut self) {
         self.offset = 0.0;
         self.linked = true;
+        // Ein eigener Loop würde B ständig von der Uhr von A wegreißen.
+        self.player.loop_on = false;
         self.active_b = false;
         self.invalidate();
     }
@@ -156,6 +163,7 @@ pub fn fade(alpha: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::player::tests::open;
 
     #[test]
     fn fit_keeps_aspect_and_centers() {
@@ -183,5 +191,48 @@ mod tests {
     #[test]
     fn mode_cycles() {
         assert_eq!(Mode::Wipe.next().next().next(), Mode::Wipe);
+    }
+
+    fn run(a: &mut Player, c: &mut Compare, ms: u64) {
+        let t = std::time::Instant::now();
+        while t.elapsed().as_millis() < u128::from(ms) {
+            a.poll();
+            c.player.poll();
+            c.follow_master(a);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+    }
+
+    /// Abstand der angezeigten Frames von A und B.
+    fn gap(a: &Player, c: &Compare) -> usize {
+        a.frame_no().unwrap().abs_diff(c.player.frame_no().unwrap())
+    }
+
+    /// Angekündigter Sync-Start: B muss mit A loslaufen, obwohl sich nur „spielt“ ändert.
+    #[test]
+    fn b_follows_announced_start() {
+        let mut a = open("cut.mp4");
+        let mut c = Compare::new(open("cut.mp4"));
+        run(&mut a, &mut c, 300);
+        a.play_delay = Some(std::time::Duration::from_millis(100));
+        a.toggle();
+        run(&mut a, &mut c, 1000);
+        assert!(a.playing && c.player.playing);
+        assert!(a.frame_no() > Some(5) && gap(&a, &c) <= 3);
+    }
+
+    /// Ein Loop, der bei gelöster Kopplung auf B gesetzt wurde, darf nach dem Koppeln nicht stören.
+    #[test]
+    fn relinking_drops_loop_of_b() {
+        let mut a = open("cut.mp4");
+        let mut c = Compare::new(open("cut.mp4"));
+        run(&mut a, &mut c, 300);
+        c.unlink();
+        (c.player.loop_in, c.player.loop_out) = (Some(0), Some(5));
+        c.player.loop_on = true;
+        c.link(&a);
+        a.toggle();
+        run(&mut a, &mut c, 1000);
+        assert!(a.frame_no() > Some(10) && gap(&a, &c) <= 3);
     }
 }
